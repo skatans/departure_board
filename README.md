@@ -7,7 +7,7 @@ A Python departure board for the Waveshare 7.5-inch red/black e-Paper display. I
 
 ```bash
 python3 app.py
-``
+```
 
 ## Configuration
 
