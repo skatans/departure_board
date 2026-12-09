@@ -58,6 +58,12 @@ if PREVIEW_MODE:
         def init(self):
             logging.info("Preview mode: physical display not initialized")
 
+        def init_part(self):
+            logging.info("Preview mode: partial refresh is simulated")
+
+        def display_Partial(self, black_buffer, x_start, y_start, x_end, y_end):
+            pass
+
         def sleep(self):
             pass
 
@@ -82,8 +88,10 @@ def get_api_url(site_id):
         f"sites/{site_id}/departures"
     )
 
-# How often to update the display (in seconds)
-UPDATE_INTERVAL = 300
+# Fetch new departure data every 10 minutes
+UPDATE_INTERVAL = 600
+# Recalculate clock/countdowns every minute without fetching data
+DYNAMIC_UPDATE_INTERVAL = 60
 # Keep track of the last successful departures to display in case of API errors
 last_departures = []
 
@@ -172,7 +180,8 @@ def get_departures(site_id):
                 "minutes": minutes,
                 "destination": dep.get("destination", ""),
                 "line": dep.get("line", {}).get("designation", ""),
-                "transport_mode": dep.get("line", {}).get("transport_mode", "")
+                "transport_mode": dep.get("line", {}).get("transport_mode", ""),
+                "departure_at": expected
             })
 
     # sort the departures by minutes until departure
@@ -184,27 +193,56 @@ def get_departures(site_id):
 # --------------------------------------------------
 # DRAW DEPARTURE BOARD
 # --------------------------------------------------
+'''
+The board is 800 x 480 pixels. The coordinates are hardcoded right now as follows:
+- The title is drawn at (30, 20)
+- The subtitle is drawn at (30, 85)
+    - these two could be replaced by weather forecast to have better use for the space
+- The current time is drawn at (epd.width - 30, 35)
+    - time should be refreshed every minute without fetching new data
+- A horizontal line is drawn from (30, 145) to (epd.width - 30, 145)
+- Then, the departure lines:
+    - the departures are drawn starting at y=175, with each departure taking up 52 pixels in height.
+    - the departure time is drawn at (30, y)
+    - the line designation is drawn at (125, y)
+    - the destination is drawn at (220, y)
+    - the countdowns (minutes until departure) are drawn at (520, y)
+        - these are updated every minute without fetching new data
+'''
 
-def display_departures(departures):
-    # the e-display object, global for main loop access
-    global epd
+def draw_header(font_title, font):
+    global epd, header_black, header_red
+
+    if header_black is not None:
+        return
+
+    header_black = Image.new('1', (epd.width, epd.height), 255)
+    header_red = Image.new('1', (epd.width, epd.height), 255)
+
+    draw = ImageDraw.Draw(header_black)
+    draw_red = ImageDraw.Draw(header_red)
+
+    draw.text((30, 20), STATION_NAME, font=font_title, fill=0)
+    draw_red.text((30, 85), "BUSS / TUNNELBANA", font=font, fill=0)
+    draw.line((30, 145, epd.width - 30, 145), fill=0, width=2)
+
+
+def draw_departures(departures, font):
+    # the e-display object and cached static frame
+    global epd, base_black, base_red
 
     # create the images for the black and red layers
     black = Image.new('1', (epd.width, epd.height), 255)
     red = Image.new('1', (epd.width, epd.height), 255)
 
+    # Paste the static header once rendered by draw_header()
+    if header_black is not None:
+        black.paste(header_black, (0, 0))
+        red.paste(header_red, (0, 0))
+
     # create drawing objects for the black and red layers
     draw = ImageDraw.Draw(black)
     draw_red = ImageDraw.Draw(red)
-
-    # load fonts for title, main text, and small text
-    font_title = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 48)
-    font = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 24)
-    font_small = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 16)
-
-    # draw the title and subtitle on the display
-    draw.text((30, 20), STATION_NAME, font=font_title, fill=0)
-    draw_red.text((30, 85), "BUSS / TUNNELBANA", font=font, fill=0)
 
     # get and draw the current time on the display
     now = datetime.now().astimezone()
@@ -212,9 +250,6 @@ def display_departures(departures):
     time_box = draw.textbbox((0, 0), time_text, font=font)
     draw.text((epd.width - (time_box[2] - time_box[0]) - 30, 35),
               time_text, font=font, fill=0)
-
-    # horizontal line to separate the header from the departures
-    draw.line((30, 145, epd.width - 30, 145), fill=0, width=2)
 
     # starting y-coordinate for the departures list
     y = 175
@@ -240,7 +275,7 @@ def display_departures(departures):
 
             # optionally a letter for Bus/Metro
             #mode_mark = "B" if mode == "BUS" else "M" if mode == "METRO" else ""
-            #draw_red.text((100, y), mode_mark, font=font_small, fill=0)
+            #draw_red.text((100, y), mode_mark, font=font , fill=0)
             draw_red.text((125, y), line, font=font, fill=0)
 
             # truncate destination if it's too long
@@ -257,8 +292,104 @@ def display_departures(departures):
             # increment y-coordinate for the next departure entry
             y += 52
 
+    base_black = black.copy()
+    base_red = red.copy()
+
     logging.info("Updating e-Paper display...")
     epd.display(epd.getbuffer(black), epd.getbuffer(red))
+
+
+# --------------------------------------------------
+# DYNAMIC MINUTE UPDATE
+# --------------------------------------------------
+
+base_black = None
+base_red = None
+header_black = None
+header_red = None
+
+
+def seconds_until_next_minute():
+    now = datetime.now().astimezone()
+    seconds_into_minute = now.second + (now.microsecond / 1_000_000)
+    return DYNAMIC_UPDATE_INTERVAL - seconds_into_minute
+
+
+def schedule_next_dynamic_update():
+    return time.monotonic() + seconds_until_next_minute()
+
+
+def refresh_dynamic_fields(departures, font):
+    global base_black, base_red
+
+    if base_black is None:
+        return
+
+    black = base_black.copy()
+    red = base_red.copy()
+
+    draw = ImageDraw.Draw(black)
+
+    # Clear old dynamic values before drawing the new minute values
+    # time (this is not working properly for some reason)
+    draw.rectangle((600, 24, 799, 79), fill=255)
+    # departures (this is working properly, curious)
+    draw.rectangle((520, 168, 799, 435), fill=255)
+
+    now = datetime.now().astimezone()
+
+    live_departures = []
+    for dep in departures:
+        expected = dep.get("departure_at")
+        if expected is None:
+            continue
+
+        minutes = int((expected - now).total_seconds() / 60)
+        if minutes > 5:
+            live_dep = dep.copy()
+            live_dep["minutes"] = minutes
+            live_departures.append(live_dep)
+
+    groups = {}
+    for dep in live_departures:
+        key = (dep["transport_mode"], dep["line"], dep["destination"])
+        if key not in groups:
+            groups[key] = []
+        if len(groups[key]) < 3:
+            groups[key].append(dep)
+
+    y = 175
+    for (mode, line, destination), group in list(groups.items())[:5]:
+        countdowns = "  ".join(
+            str(dep["minutes"])+ " min" for dep in group
+        )
+        draw.text((520, y), countdowns, font=font, fill=0)
+        y += 52
+
+    # draw the current time
+    now = datetime.now().astimezone()
+    time_text = now.strftime("%H:%M")
+    time_box = draw.textbbox((0, 0), time_text, font=font)
+    draw.text((800 - (time_box[2] - time_box[0]) - 30, 35),
+              time_text, font=font, fill=0)
+
+    if PREVIEW_MODE:
+        epd.display(epd.getbuffer(black), epd.getbuffer(red))
+    else:
+        # partal refresh
+        epd.init_part()
+
+        # crop the regions for partial update
+        clock_region = black.crop((600, 24, 800, 80))
+        countdown_region = black.crop((520, 168, 800, 436))
+
+        # partial updates
+        epd.display_Partial(
+            clock_region.tobytes(), 600, 24, 800, 80
+        )
+        epd.display_Partial(
+            countdown_region.tobytes(), 520, 168, 800, 436
+        )
 
 
 # --------------------------------------------------
@@ -266,77 +397,92 @@ def display_departures(departures):
 # get and display the departures, errors shown in the log
 # --------------------------------------------------
 
-try:
+def main():
+    global epd
 
-    logging.info("Starting Bergshamra departure board")
+    try:
+        logging.info("Starting departure board")
 
-    if PREVIEW_MODE:
-        epd = PreviewDisplay()
-        logging.info("Starting preview mode")
-    else:
-        epd = epd7in5b_V2.EPD()
-        logging.info("Initialising display...")
+        if PREVIEW_MODE:
+            epd = PreviewDisplay()
+            logging.info("Starting preview mode")
+        else:
+            epd = epd7in5b_V2.EPD()
+            logging.info("Initialising display...")
 
-    epd.init()
+        epd.init()
+        font_title = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 48)
+        font = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 24)
+        draw_header(font_title, font)
 
-    while True:
+        departures = []
+        next_fetch = 0
+        next_dynamic_update = schedule_next_dynamic_update()
 
-        try:
+        while True:
+            current_time = time.monotonic()
 
-            logging.info("Fetching departures...")
+            if current_time >= next_fetch:
+                try:
+                    logging.info("Fetching new departure data...")
 
-            departures = get_departures(SITE_ID)
+                    departures = get_departures(SITE_ID)
+                    last_departures[:] = departures
 
-            last_departures[:] = departures
+                    for dep in departures:
+                        print(
+                            dep["time"],
+                            "Line", dep["line"],
+                            dep["destination"],
+                            str(dep["minutes"])+ " min"
+                        )
 
-            for dep in departures:
-                print(
-                    dep["time"],
-                    "Line", dep["line"],
-                    dep["destination"],
-                    str(dep["minutes"])+ " min"
-                )
+                    draw_departures(departures, font)
 
-            display_departures(departures)
+                except requests.RequestException as e:
+                    logging.error("SL API error: %s", e)
 
-        except requests.RequestException as e:
+                    if last_departures:
+                        departures = list(last_departures)
+                        logging.info("Displaying last successful departure data")
+                        draw_departures(departures, font)
 
-            logging.error("SL API error: %s", e)
+                except Exception as e:
+                    logging.exception("Update error: %s", e)
 
-            if last_departures:
-                logging.info("Displaying last successful departure data")
-                display_departures(last_departures)
+                next_fetch = time.monotonic() + UPDATE_INTERVAL
 
-        except Exception as e:
+            if current_time >= next_dynamic_update:
+                logging.info("Refreshing dynamic fields...")
+                if departures:
+                    refresh_dynamic_fields(departures, font)
+                next_dynamic_update = schedule_next_dynamic_update()
 
-            logging.exception("Update error: %s", e)
+            now_monotonic = time.monotonic()
+            sleep_seconds = min(
+                max(0, next_fetch - now_monotonic),
+                max(0, next_dynamic_update - now_monotonic)
+            )
+            time.sleep(max(0.01, min(1, sleep_seconds)))
 
-        logging.info(
-            "Next update in %s seconds",
-            UPDATE_INTERVAL
-        )
+    except KeyboardInterrupt:
+        logging.info("Stopping departure board...")
 
-        time.sleep(UPDATE_INTERVAL)
+    except Exception:
+        logging.exception("Fatal error")
+
+    finally:
+        if epd is not None:
+            try:
+                epd.sleep()
+            except Exception:
+                pass
+
+            if not PREVIEW_MODE:
+                epd7in5b_V2.epdconfig.module_exit(cleanup=True)
+
+        logging.info("Display sleeping")
 
 
-except KeyboardInterrupt:
-
-    logging.info("Stopping departure board...")
-
-except Exception:
-
-    logging.exception("Fatal error")
-
-finally:
-
-    if epd is not None:
-
-        try:
-            epd.sleep()
-        except Exception:
-            pass
-
-        if not PREVIEW_MODE:
-            epd7in5b_V2.epdconfig.module_exit(cleanup=True)
-
-    logging.info("Display sleeping")
+if __name__ == "__main__":
+    main()
