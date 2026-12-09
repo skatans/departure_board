@@ -78,14 +78,13 @@ else:
 # SETTINGS
 # --------------------------------------------------
 
-from config import ALLOWED_DEPARTURES, SITE_ID, STATION_NAME
+from config import API_KEY, ALLOWED_DEPARTURES, SITE_IDS, STATION_NAME
 
 # Function to get the API URL for a given site ID
-# Useful if we want to fetch several stations in the future
 def get_api_url(site_id):
     return (
-        "https://transport.integration.sl.se/v1/"
-        f"sites/{site_id}/departures"
+        "https://realtime-api.trafiklab.se/v1/"
+        f"departures/{site_id}?key={API_KEY}"
     )
 
 # Fetch new departure data every 10 minutes
@@ -114,15 +113,12 @@ def departure_is_allowed(transport_mode, line, destination):
 # GET DEPARTURES FROM SL API
 # --------------------------------------------------
 
-def get_departures(site_id):
+def get_departures_for_site(site_id):
 
     # try fetching the departures (limited to two attempts for now)
     for attempt in range(2):
         response = requests.get(
             get_api_url(site_id),
-            params={
-                "forecast": 60
-            },
             timeout=15
         )
 
@@ -155,9 +151,12 @@ def get_departures(site_id):
     results = []
 
     for dep in departures:
+        if dep.get("canceled"):
+            continue
+
         # convert the expected departure time from ISO format to a datetime object
         expected = datetime.fromisoformat(
-            dep["expected"].replace("Z", "+00:00")
+            dep["realtime"]
         ).astimezone()
 
         # calculate minutes until departure
@@ -166,9 +165,9 @@ def get_departures(site_id):
         # Only get departures that are more than 5 minutes away
         if minutes > 5:
             # parse info from this departure item
-            transport_mode = dep.get("line", {}).get("transport_mode", "")
-            line = dep.get("line", {}).get("designation", "")
-            destination = dep.get("destination", "")
+            transport_mode = dep["route"]["transport_mode"]
+            line = dep["route"]["designation"]
+            destination = dep["route"]["destination"]["name"]
 
             # filter departures based on the whitelist if it's set
             if not departure_is_allowed(transport_mode, line, destination):
@@ -178,15 +177,31 @@ def get_departures(site_id):
             results.append({
                 "time": expected.strftime("%H:%M"),
                 "minutes": minutes,
-                "destination": dep.get("destination", ""),
-                "line": dep.get("line", {}).get("designation", ""),
-                "transport_mode": dep.get("line", {}).get("transport_mode", ""),
+                "destination": destination,
+                "line": line,
+                "transport_mode": transport_mode,
                 "departure_at": expected
             })
 
     # sort the departures by minutes until departure
     results.sort(key=lambda x: x["minutes"])
 
+    return results
+
+
+def get_departures(site_ids):
+    # fetch each configured stop and combine the normalized departure results
+    if isinstance(site_ids, str):
+        site_ids = [site_ids]
+
+    results = []
+
+    for site_id in site_ids:
+        logging.info("Fetching departures for site %s...", site_id)
+        results.extend(get_departures_for_site(site_id))
+
+    # sort the combined list so the nearest departure is shown first
+    results.sort(key=lambda x: x["departure_at"])
     return results
 
 
@@ -426,7 +441,7 @@ def main():
                 try:
                     logging.info("Fetching new departure data...")
 
-                    departures = get_departures(SITE_ID)
+                    departures = get_departures(SITE_IDS)
                     last_departures[:] = departures
 
                     for dep in departures:

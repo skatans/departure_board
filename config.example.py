@@ -1,6 +1,9 @@
+# API key
+API_KEY = ""
+
 # Station and departure-board settings
 
-SITE_ID = "3405"
+SITE_IDS = ["740001179"]
 STATION_NAME = "Karolinska institutet norra"
 
 # Optional whitelist. Use None to show every departure.
