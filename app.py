@@ -5,6 +5,7 @@ import requests
 import time
 import sys
 import os
+import json
 import logging
 
 from datetime import datetime
@@ -78,7 +79,7 @@ else:
 # SETTINGS
 # --------------------------------------------------
 
-from config import API_KEY, ALLOWED_DEPARTURES, SITE_IDS, STATION_NAME
+from config import API_KEY, ALLOWED_DEPARTURES, SITE_IDS, STATION_NAME, SUBTITLE
 
 # Function to get the API URL for a given site ID
 def get_api_url(site_id):
@@ -238,7 +239,7 @@ def draw_header(font_title, font):
     draw_red = ImageDraw.Draw(header_red)
 
     draw.text((30, 20), STATION_NAME, font=font_title, fill=0)
-    draw_red.text((30, 85), "BUSS / TUNNELBANA", font=font, fill=0)
+    draw_red.text((30, 85), SUBTITLE, font=font, fill=0)
     draw.line((30, 145, epd.width - 30, 145), fill=0, width=2)
 
 
@@ -347,7 +348,7 @@ def refresh_dynamic_fields(departures, font):
 
     # Clear old dynamic values before drawing the new minute values
     # time (this is not working properly for some reason)
-    draw.rectangle((600, 24, 799, 79), fill=255)
+    draw.rectangle((520, 1, 799, 150), fill=255)
     # departures (this is working properly, curious)
     draw.rectangle((520, 168, 799, 435), fill=255)
 
@@ -395,16 +396,84 @@ def refresh_dynamic_fields(departures, font):
         epd.init_part()
 
         # crop the regions for partial update
-        clock_region = black.crop((600, 24, 800, 80))
+        clock_region = black.crop((600, 1, 800, 150))
         countdown_region = black.crop((520, 168, 800, 436))
 
         # partial updates
         epd.display_Partial(
-            clock_region.tobytes(), 600, 24, 800, 80
+            clock_region.tobytes(), 600, 1, 800, 150
         )
         epd.display_Partial(
             countdown_region.tobytes(), 520, 168, 800, 436
         )
+
+
+# --------------------------------------------------
+# CACHE
+# --------------------------------------------------
+
+# Cache successful API results locally so the board can start without a fresh fetch.
+CACHE_FILE = os.path.join(APP_DIR, "departure_cache.json")
+
+
+def save_departure_cache(departures):
+    """Save normalized departures as JSON with a fetch timestamp."""
+    serializable_departures = []
+
+    for dep in departures:
+        cached_dep = dep.copy()
+        departure_at = cached_dep.get("departure_at")
+        if departure_at is not None:
+            cached_dep["departure_at"] = departure_at.isoformat()
+        serializable_departures.append(cached_dep)
+
+    cache = {
+        "updated_at": datetime.now().astimezone().isoformat(),
+        "departures": serializable_departures,
+    }
+
+    temporary_file = CACHE_FILE + ".tmp"
+    with open(temporary_file, "w", encoding="utf-8") as cache_file:
+        json.dump(cache, cache_file, ensure_ascii=False, indent=2)
+    os.replace(temporary_file, CACHE_FILE)
+
+
+def load_departure_cache():
+    """Load cached departures and restore them for the current minute."""
+    if not os.path.exists(CACHE_FILE):
+        # Create an empty cache immediately; the first API fetch will populate it.
+        save_departure_cache([])
+        logging.info("Created empty departure cache at %s", CACHE_FILE)
+
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as cache_file:
+            cache = json.load(cache_file)
+
+        updated_at = datetime.fromisoformat(
+            cache["updated_at"].replace("Z", "+00:00")
+        ).astimezone()
+
+        now = datetime.now().astimezone()
+        departures = []
+
+        for dep in cache.get("departures", []):
+            departure_at = datetime.fromisoformat(
+                dep["departure_at"].replace("Z", "+00:00")
+            ).astimezone()
+
+            minutes = int((departure_at - now).total_seconds() / 60)
+            if minutes > 5:
+                cached_dep = dep.copy()
+                cached_dep["departure_at"] = departure_at
+                cached_dep["minutes"] = minutes
+                departures.append(cached_dep)
+
+        departures.sort(key=lambda x: x["departure_at"])
+        return departures, updated_at
+
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as error:
+        logging.warning("Could not load departure cache: %s", error)
+        return [], None
 
 
 # --------------------------------------------------
@@ -431,7 +500,26 @@ def main():
         draw_header(font_title, font)
 
         departures = []
+        cached_departures, cached_updated_at = load_departure_cache()
         next_fetch = 0
+
+        if cached_departures and cached_updated_at is not None:
+            cache_age = (
+                datetime.now().astimezone() - cached_updated_at
+            ).total_seconds()
+
+            if 0 <= cache_age < UPDATE_INTERVAL:
+                departures = cached_departures
+                last_departures[:] = departures
+                logging.info(
+                    "Using cached departure data (%d seconds old)",
+                    int(cache_age)
+                )
+                draw_departures(departures, font)
+                next_fetch = time.monotonic() + (UPDATE_INTERVAL - cache_age)
+            else:
+                logging.info("Departure cache is stale; fetching new data")
+
         next_dynamic_update = schedule_next_dynamic_update()
 
         while True:
@@ -443,16 +531,7 @@ def main():
 
                     departures = get_departures(SITE_IDS)
                     last_departures[:] = departures
-
-                    for dep in departures:
-                        print(
-                            dep["time"],
-                            "Line", dep["line"],
-                            dep["destination"],
-                            str(dep["minutes"])+ " min"
-                        )
-
-                    draw_departures(departures, font)
+                    save_departure_cache(departures)
 
                 except requests.RequestException as e:
                     logging.error("SL API error: %s", e)
@@ -500,4 +579,23 @@ def main():
 
 
 if __name__ == "__main__":
+    # try to load departures from the cache at startup
+    try:
+        cached_departures, updated_at = load_departure_cache()
+
+        if cached_departures:
+            logging.info("Loaded %d departures from cache", len(cached_departures))
+            for dep in cached_departures:
+                print(
+                    dep["time"],
+                    "Line", dep["line"],
+                    dep["destination"],
+                    str(dep["minutes"])+ " min"
+                )
+        else:
+            logging.info("No valid departures found in cache")
+
+    except Exception as e:
+        logging.exception("Error loading departure cache: %s", e)
+
     main()

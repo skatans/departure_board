@@ -5,6 +5,7 @@ API_KEY = ""
 
 SITE_IDS = ["740001179"]
 STATION_NAME = "Karolinska institutet norra"
+SUBTITLE = "Subtitle text"
 
 # Optional whitelist. Use None to show every departure.
 # - Two-part entries keep both directions: ("METRO", "14")
