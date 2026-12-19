@@ -98,6 +98,8 @@ last_departures = []
 logging.basicConfig(level=logging.INFO)
 
 epd = None
+font_title = None
+font = None
 
 
 def departure_is_allowed(transport_mode, line, destination):
@@ -226,8 +228,8 @@ The board is 800 x 480 pixels. The coordinates are hardcoded right now as follow
         - these are updated every minute without fetching new data
 '''
 
-def draw_header(font_title, font):
-    global epd, header_black, header_red
+def draw_header():
+    global epd, header_black, header_red, font_title, font
 
     if header_black is not None:
         return
@@ -243,9 +245,9 @@ def draw_header(font_title, font):
     draw.line((30, 145, epd.width - 30, 145), fill=0, width=2)
 
 
-def draw_departures(departures, font):
+def draw_departures(departures):
     # the e-display object and cached static frame
-    global epd, base_black, base_red
+    global epd, base_black, base_red, font
 
     # create the images for the black and red layers
     black = Image.new('1', (epd.width, epd.height), 255)
@@ -335,8 +337,8 @@ def schedule_next_dynamic_update():
     return time.monotonic() + seconds_until_next_minute()
 
 
-def refresh_dynamic_fields(departures, font):
-    global base_black, base_red
+def refresh_dynamic_fields(departures):
+    global base_black, base_red, font
 
     if base_black is None:
         return
@@ -482,7 +484,7 @@ def load_departure_cache():
 # --------------------------------------------------
 
 def main():
-    global epd
+    global epd, font_title, font
 
     try:
         logging.info("Starting departure board")
@@ -497,7 +499,7 @@ def main():
         epd.init()
         font_title = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 48)
         font = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 24)
-        draw_header(font_title, font)
+        draw_header()
 
         departures = []
         cached_departures, cached_updated_at = load_departure_cache()
@@ -515,7 +517,7 @@ def main():
                     "Using cached departure data (%d seconds old)",
                     int(cache_age)
                 )
-                draw_departures(departures, font)
+                draw_departures(departures)
                 next_fetch = time.monotonic() + (UPDATE_INTERVAL - cache_age)
             else:
                 logging.info("Departure cache is stale; fetching new data")
@@ -539,7 +541,7 @@ def main():
                     if last_departures:
                         departures = list(last_departures)
                         logging.info("Displaying last successful departure data")
-                        draw_departures(departures, font)
+                        draw_departures(departures)
 
                 except Exception as e:
                     logging.exception("Update error: %s", e)
@@ -549,7 +551,7 @@ def main():
             if current_time >= next_dynamic_update:
                 logging.info("Refreshing dynamic fields...")
                 if departures:
-                    refresh_dynamic_fields(departures, font)
+                    refresh_dynamic_fields(departures)
                 next_dynamic_update = schedule_next_dynamic_update()
 
             now_monotonic = time.monotonic()
