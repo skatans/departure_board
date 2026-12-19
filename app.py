@@ -98,6 +98,7 @@ last_departures = []
 logging.basicConfig(level=logging.INFO)
 
 epd = None
+board = None
 font_title = None
 font = None
 
@@ -154,6 +155,7 @@ def get_departures_for_site(site_id):
     results = []
 
     for dep in departures:
+        # skip canceled departures
         if dep.get("canceled"):
             continue
 
@@ -228,53 +230,57 @@ The board is 800 x 480 pixels. The coordinates are hardcoded right now as follow
         - these are updated every minute without fetching new data
 '''
 
-def draw_header():
-    global epd, header_black, header_red, font_title, font
+class HeaderArea:
+    def __init__(self, width, height, title, subtitle, title_font, font):
+        self.width = width
+        self.height = height
+        self.title = title
+        self.subtitle = subtitle
+        self.title_font = title_font
+        self.font = font
+        self.black = None
+        self.red = None
 
-    if header_black is not None:
-        return
+    def draw(self):
+        # draw static header elements only once
+        if self.black is not None:
+            return
 
-    header_black = Image.new('1', (epd.width, epd.height), 255)
-    header_red = Image.new('1', (epd.width, epd.height), 255)
+        self.black = Image.new('1', (self.width, self.height), 255)
+        self.red = Image.new('1', (self.width, self.height), 255)
 
-    draw = ImageDraw.Draw(header_black)
-    draw_red = ImageDraw.Draw(header_red)
+        draw = ImageDraw.Draw(self.black)
+        draw_red = ImageDraw.Draw(self.red)
 
-    draw.text((30, 20), STATION_NAME, font=font_title, fill=0)
-    draw_red.text((30, 85), SUBTITLE, font=font, fill=0)
-    draw.line((30, 145, epd.width - 30, 145), fill=0, width=2)
+        draw.text((30, 20), self.title, font=self.title_font, fill=0)
+        draw_red.text((30, 85), self.subtitle, font=self.font, fill=0)
+        draw.line((30, 145, self.width - 30, 145), fill=0, width=2)
 
 
-def draw_departures(departures):
-    # the e-display object and cached static frame
-    global epd, base_black, base_red, font
+class ClockArea:
+    def __init__(self, width, font):
+        self.width = width
+        self.font = font
+        self.bounds = (520, 1, 799, 120)
 
-    # create the images for the black and red layers
-    black = Image.new('1', (epd.width, epd.height), 255)
-    red = Image.new('1', (epd.width, epd.height), 255)
+    def draw(self, black):
+        # clear and redraw the clock region
+        draw = ImageDraw.Draw(black)
+        draw.rectangle(self.bounds, fill=255)
 
-    # Paste the static header once rendered by draw_header()
-    if header_black is not None:
-        black.paste(header_black, (0, 0))
-        red.paste(header_red, (0, 0))
+        now = datetime.now().astimezone()
+        time_text = now.strftime("%H:%M")
+        time_box = draw.textbbox((0, 0), time_text, font=self.font)
+        draw.text((self.width - (time_box[2] - time_box[0]) - 30, 35),
+                  time_text, font=self.font, fill=0)
 
-    # create drawing objects for the black and red layers
-    draw = ImageDraw.Draw(black)
-    draw_red = ImageDraw.Draw(red)
 
-    # get and draw the current time on the display
-    now = datetime.now().astimezone()
-    time_text = now.strftime("%H:%M")
-    time_box = draw.textbbox((0, 0), time_text, font=font)
-    draw.text((epd.width - (time_box[2] - time_box[0]) - 30, 35),
-              time_text, font=font, fill=0)
+class DepartureArea:
+    def __init__(self, font):
+        self.font = font
 
-    # starting y-coordinate for the departures list
-    y = 175
-
-    if not departures:
-        draw.text((30, y), "Inga avganger hittades", font=font, fill=0)
-    else:
+    def group_departures(self, departures):
+        # group matching route and destination departures
         groups = {}
         for dep in departures:
             key = (
@@ -286,35 +292,131 @@ def draw_departures(departures):
                 groups[key] = []
             if len(groups[key]) < 3:
                 groups[key].append(dep)
+        return groups
 
-        for (mode, line, destination), group in list(groups.items())[:5]:
-            # display the time for the first departure in the group
-            draw.text((30, y), group[0]["time"], font=font, fill=0)
+    def draw(self, black, red, departures):
+        draw = ImageDraw.Draw(black)
+        draw_red = ImageDraw.Draw(red)
+        y = 175
 
-            # optionally a letter for Bus/Metro
-            #mode_mark = "B" if mode == "BUS" else "M" if mode == "METRO" else ""
-            #draw_red.text((100, y), mode_mark, font=font , fill=0)
-            draw_red.text((125, y), line, font=font, fill=0)
+        if not departures:
+            draw.text((30, y), "Inga avganger hittades", font=self.font, fill=0)
+            return
 
-            # truncate destination if it's too long
+        for (mode, line, destination), group in list(
+            self.group_departures(departures).items()
+        )[:5]:
+            draw.text((30, y), group[0]["time"], font=self.font, fill=0)
+            draw_red.text((125, y), line, font=self.font, fill=0)
+
             if len(destination) > 20:
                 destination = destination[:19] + "..."
-            draw.text((220, y), destination, font=font, fill=0)
+            draw.text((220, y), destination, font=self.font, fill=0)
 
-            # the three next departures, displayed as minutes until departure
             countdowns = "  ".join(
-                str(dep["minutes"]) + " min" for dep in group
+                str(dep["minutes"])+ " min" for dep in group
             )
-            draw.text((520, y), countdowns, font=font, fill=0)
-
-            # increment y-coordinate for the next departure entry
+            draw.text((520, y), countdowns, font=self.font, fill=0)
             y += 52
 
-    base_black = black.copy()
-    base_red = red.copy()
+    def refresh_countdowns(self, black, departures):
+        draw = ImageDraw.Draw(black)
+        draw.rectangle((520, 168, 799, 435), fill=255)
 
-    logging.info("Updating e-Paper display...")
-    epd.display(epd.getbuffer(black), epd.getbuffer(red))
+        y = 175
+        for (mode, line, destination), group in list(
+            self.group_departures(departures).items()
+        )[:5]:
+            countdowns = "  ".join(
+                str(dep["minutes"])+ " min" for dep in group
+            )
+            draw.text((520, y), countdowns, font=self.font, fill=0)
+            y += 52
+
+
+class DepartureBoard:
+    def __init__(self, display, font_title, font):
+        self.display = display
+        self.width = display.width
+        self.height = display.height
+        self.header = HeaderArea(
+            self.width, self.height, STATION_NAME, SUBTITLE,
+            font_title, font
+        )
+        self.clock = ClockArea(self.width, font_title)
+        self.departures = DepartureArea(font)
+        self.base_black = None
+        self.base_red = None
+
+    def refresh_full(self, departures):
+        # create a complete black and red frame
+        black = Image.new('1', (self.width, self.height), 255)
+        red = Image.new('1', (self.width, self.height), 255)
+
+        self.header.draw()
+        if self.header.black is not None:
+            black.paste(self.header.black, (0, 0))
+            red.paste(self.header.red, (0, 0))
+
+        self.clock.draw(black)
+        self.departures.draw(black, red, departures)
+
+        # keep a copy for minute refreshes
+        self.base_black = black.copy()
+        self.base_red = red.copy()
+
+        logging.info("Updating e-Paper display...")
+        self.display.display(
+            self.display.getbuffer(black),
+            self.display.getbuffer(red)
+        )
+
+    def refresh_dynamic(self, departures):
+        # copy the cached frame before changing dynamic values
+        if self.base_black is None:
+            return
+
+        black = self.base_black.copy()
+        red = self.base_red.copy()
+        draw = ImageDraw.Draw(black)
+
+        # clear old dynamic values before drawing the new minute values
+        self.clock.draw(black)
+        draw.rectangle((520, 168, 799, 435), fill=255)
+
+        now = datetime.now().astimezone()
+        live_departures = []
+        for dep in departures:
+            expected = dep.get("departure_at")
+            if expected is None:
+                continue
+
+            minutes = int((expected - now).total_seconds() / 60)
+            if minutes > 5:
+                live_dep = dep.copy()
+                live_dep["minutes"] = minutes
+                live_departures.append(live_dep)
+
+        self.departures.refresh_countdowns(black, live_departures)
+
+        if PREVIEW_MODE:
+            self.display.display(
+                self.display.getbuffer(black),
+                self.display.getbuffer(red)
+            )
+        else:
+            # partial refresh
+            self.display.init_part()
+
+            clock_region = black.crop((600, 1, 800, 150))
+            countdown_region = black.crop((520, 168, 800, 436))
+
+            self.display.display_Partial(
+                clock_region.tobytes(), 600, 1, 800, 150
+            )
+            self.display.display_Partial(
+                countdown_region.tobytes(), 520, 168, 800, 436
+            )
 
 
 # --------------------------------------------------
@@ -419,7 +521,7 @@ CACHE_FILE = os.path.join(APP_DIR, "departure_cache.json")
 
 
 def save_departure_cache(departures):
-    """Save normalized departures as JSON with a fetch timestamp."""
+    # save normalized departures as json with a fetch timestamp
     serializable_departures = []
 
     for dep in departures:
@@ -435,15 +537,16 @@ def save_departure_cache(departures):
     }
 
     temporary_file = CACHE_FILE + ".tmp"
+    # write and rename atomically so readers never see a partial cache
     with open(temporary_file, "w", encoding="utf-8") as cache_file:
         json.dump(cache, cache_file, ensure_ascii=False, indent=2)
     os.replace(temporary_file, CACHE_FILE)
 
 
 def load_departure_cache():
-    """Load cached departures and restore them for the current minute."""
+    # load cached departures and restore their departure datetimes
     if not os.path.exists(CACHE_FILE):
-        # Create an empty cache immediately; the first API fetch will populate it.
+        # create an empty cache immediately; the first api fetch will populate it
         save_departure_cache([])
         logging.info("Created empty departure cache at %s", CACHE_FILE)
 
@@ -484,7 +587,7 @@ def load_departure_cache():
 # --------------------------------------------------
 
 def main():
-    global epd, font_title, font
+    global epd, font_title, font, board
 
     try:
         logging.info("Starting departure board")
@@ -499,12 +602,13 @@ def main():
         epd.init()
         font_title = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 48)
         font = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 24)
-        draw_header()
+        board = DepartureBoard(epd, font_title, font)
 
         departures = []
         cached_departures, cached_updated_at = load_departure_cache()
         next_fetch = 0
 
+        # use cache only while it is less than ten minutes old
         if cached_departures and cached_updated_at is not None:
             cache_age = (
                 datetime.now().astimezone() - cached_updated_at
@@ -517,7 +621,7 @@ def main():
                     "Using cached departure data (%d seconds old)",
                     int(cache_age)
                 )
-                draw_departures(departures)
+                board.refresh_full(departures)
                 next_fetch = time.monotonic() + (UPDATE_INTERVAL - cache_age)
             else:
                 logging.info("Departure cache is stale; fetching new data")
@@ -532,16 +636,19 @@ def main():
                     logging.info("Fetching new departure data...")
 
                     departures = get_departures(SITE_IDS)
+                    # cache and display the latest successful fetch
                     last_departures[:] = departures
                     save_departure_cache(departures)
+                    board.refresh_full(departures)
 
                 except requests.RequestException as e:
                     logging.error("SL API error: %s", e)
 
                     if last_departures:
+                        # fall back to the last successful departure list
                         departures = list(last_departures)
                         logging.info("Displaying last successful departure data")
-                        draw_departures(departures)
+                        board.refresh_full(departures)
 
                 except Exception as e:
                     logging.exception("Update error: %s", e)
@@ -549,9 +656,10 @@ def main():
                 next_fetch = time.monotonic() + UPDATE_INTERVAL
 
             if current_time >= next_dynamic_update:
+                # refresh the clock and countdown values at the minute boundary
                 logging.info("Refreshing dynamic fields...")
                 if departures:
-                    refresh_dynamic_fields(departures)
+                    board.refresh_dynamic(departures)
                 next_dynamic_update = schedule_next_dynamic_update()
 
             now_monotonic = time.monotonic()
@@ -559,6 +667,7 @@ def main():
                 max(0, next_fetch - now_monotonic),
                 max(0, next_dynamic_update - now_monotonic)
             )
+            # sleep briefly but never miss a nearby scheduled update
             time.sleep(max(0.01, min(1, sleep_seconds)))
 
     except KeyboardInterrupt:
