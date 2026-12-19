@@ -230,14 +230,29 @@ The board is 800 x 480 pixels. The coordinates are hardcoded right now as follow
         - these are updated every minute without fetching new data
 '''
 
-class HeaderArea:
-    def __init__(self, width, height, title, subtitle, title_font, font):
+class DisplayArea:
+    def __init__(self, region):
+        self.region = region
+
+    def clear(self, black):
+        left, top, right, bottom = self.region
+        draw = ImageDraw.Draw(black)
+        draw.rectangle((left, top, right - 1, bottom - 1), fill=255)
+
+    def crop(self, black):
+        return black.crop(self.region)
+
+    def coordinates(self):
+        return self.region
+
+
+class HeaderArea(DisplayArea):
+    def __init__(self, width, height, title, subtitle):
+        super().__init__((0, 0, width, 146))
         self.width = width
         self.height = height
         self.title = title
         self.subtitle = subtitle
-        self.title_font = title_font
-        self.font = font
         self.black = None
         self.red = None
 
@@ -252,32 +267,26 @@ class HeaderArea:
         draw = ImageDraw.Draw(self.black)
         draw_red = ImageDraw.Draw(self.red)
 
-        draw.text((30, 20), self.title, font=self.title_font, fill=0)
-        draw_red.text((30, 85), self.subtitle, font=self.font, fill=0)
+        draw.text((30, 20), self.title, font=font_title, fill=0)
+        draw_red.text((30, 85), self.subtitle, font=font, fill=0)
         draw.line((30, 145, self.width - 30, 145), fill=0, width=2)
 
 
-class ClockArea:
-    def __init__(self, width, font):
+class ClockArea(DisplayArea):
+    def __init__(self, width):
+        super().__init__((480, 0, 800, 140))
         self.width = width
-        self.font = font
-        self.region = (480, 0, 800, 140)
 
     def draw(self, black):
-        left, top, right, bottom = self.region
-
         # Explicitly clear the entire clock area
-        draw = ImageDraw.Draw(black)
-        draw.rectangle(
-            (left, top, right - 1, bottom - 1),
-            fill=255
-        )
+        self.clear(black)
 
         # Draw the new clock
+        draw = ImageDraw.Draw(black)
         now = datetime.now().astimezone()
         time_text = now.strftime("%H:%M")
 
-        bbox = draw.textbbox((0, 0), time_text, font=self.font)
+        bbox = draw.textbbox((0, 0), time_text, font=font)
         text_width = bbox[2] - bbox[0]
 
         x = self.width - text_width - 30
@@ -286,16 +295,14 @@ class ClockArea:
         draw.text(
             (x, y),
             time_text,
-            font=self.font,
+            font=font,
             fill=0
         )
 
 
-class DepartureArea:
-    def __init__(self, font):
-        self.font = font
-        # region is [left, top, right, bottom] for PIL crop and partial refresh
-        self.region = (520, 168, 800, 436)
+class DepartureArea(DisplayArea):
+    def __init__(self):
+        super().__init__((520, 168, 800, 436))
 
     def group_departures(self, departures):
         # group matching route and destination departures
@@ -340,30 +347,29 @@ class DepartureArea:
         y = 175
 
         if not departures:
-            draw.text((30, y), "Inga avganger hittades", font=self.font, fill=0)
+            draw.text((30, y), "Inga avganger hittades", font=font, fill=0)
             return
 
         for row in self.build_rows(departures):
             mode, line, destination = row["key"]
             group = row["group"]
 
-            draw.text((30, y), group[0]["time"], font=self.font, fill=0)
-            draw_red.text((125, y), line, font=self.font, fill=0)
+            draw.text((30, y), group[0]["time"], font=font, fill=0)
+            draw_red.text((125, y), line, font=font, fill=0)
 
             if len(destination) > 20:
                 destination = destination[:19] + "..."
-            draw.text((220, y), destination, font=self.font, fill=0)
+            draw.text((220, y), destination, font=font, fill=0)
 
             countdowns = "  ".join(
                 str(dep["minutes"])+ " min" for dep in group
             )
-            draw.text((520, y), countdowns, font=self.font, fill=0)
+            draw.text((520, y), countdowns, font=font, fill=0)
             y += 52
 
     def refresh_countdowns(self, black, departures):
+        self.clear(black)
         draw = ImageDraw.Draw(black)
-        left, top, right, bottom = self.region
-        draw.rectangle((left, top, right - 1, bottom - 1), fill=255)
 
         y = 175
         for row in self.build_rows(departures):
@@ -371,21 +377,20 @@ class DepartureArea:
             countdowns = "  ".join(
                 str(dep["minutes"])+ " min" for dep in group
             )
-            draw.text((520, y), countdowns, font=self.font, fill=0)
+            draw.text((520, y), countdowns, font=font, fill=0)
             y += 52
 
 
 class DepartureBoard:
-    def __init__(self, display, font_title, font):
+    def __init__(self, display):
         self.display = display
         self.width = display.width
         self.height = display.height
         self.header = HeaderArea(
-            self.width, self.height, STATION_NAME, SUBTITLE,
-            font_title, font
+            self.width, self.height, STATION_NAME, SUBTITLE
         )
-        self.clock = ClockArea(self.width, font_title)
-        self.departures = DepartureArea(font)
+        self.clock = ClockArea(self.width)
+        self.departures = DepartureArea()
         self.base_black = None
         self.base_red = None
         self.dynamic_refresh_count = 0
@@ -464,11 +469,11 @@ class DepartureBoard:
                 self.display.init_part()
                 self.partial_mode = True
 
-            clock_region = black.crop(self.clock.region)
-            countdown_region = black.crop(self.departures.region)
+            clock_region = self.clock.crop(black)
+            countdown_region = self.departures.crop(black)
 
-            clock_left, clock_top, clock_right, clock_bottom = self.clock.region
-            departure_left, departure_top, departure_right, departure_bottom = self.departures.region
+            clock_left, clock_top, clock_right, clock_bottom = self.clock.coordinates()
+            departure_left, departure_top, departure_right, departure_bottom = self.departures.coordinates()
 
             self.display.display_Partial(
                 clock_region.tobytes(),
@@ -626,7 +631,7 @@ def main():
         epd.init()
         font_title = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 48)
         font = ImageFont.truetype(os.path.join(picdir, 'Font.ttc'), 24)
-        board = DepartureBoard(epd, font_title, font)
+        board = DepartureBoard(epd)
 
         departures = []
         cached_departures, cached_updated_at = load_departure_cache()
