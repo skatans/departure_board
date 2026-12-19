@@ -261,23 +261,41 @@ class ClockArea:
     def __init__(self, width, font):
         self.width = width
         self.font = font
-        self.bounds = (520, 1, 799, 120)
+        self.region = (480, 0, 800, 140)
 
     def draw(self, black):
-        # clear and redraw the clock region
-        draw = ImageDraw.Draw(black)
-        draw.rectangle(self.bounds, fill=255)
+        left, top, right, bottom = self.region
 
+        # Explicitly clear the entire clock area
+        draw = ImageDraw.Draw(black)
+        draw.rectangle(
+            (left, top, right - 1, bottom - 1),
+            fill=255
+        )
+
+        # Draw the new clock
         now = datetime.now().astimezone()
         time_text = now.strftime("%H:%M")
-        time_box = draw.textbbox((0, 0), time_text, font=self.font)
-        draw.text((self.width - (time_box[2] - time_box[0]) - 30, 35),
-                  time_text, font=self.font, fill=0)
+
+        bbox = draw.textbbox((0, 0), time_text, font=self.font)
+        text_width = bbox[2] - bbox[0]
+
+        x = self.width - text_width - 30
+        y = 35
+
+        draw.text(
+            (x, y),
+            time_text,
+            font=self.font,
+            fill=0
+        )
 
 
 class DepartureArea:
     def __init__(self, font):
         self.font = font
+        # region is [left, top, right, bottom] for PIL crop and partial refresh
+        self.region = (520, 168, 800, 436)
 
     def group_departures(self, departures):
         # group matching route and destination departures
@@ -294,6 +312,28 @@ class DepartureArea:
                 groups[key].append(dep)
         return groups
 
+    def build_rows(self, departures):
+        # build display rows once so time and countdown columns stay synchronized
+        sorted_departures = sorted(departures, key=lambda dep: dep["departure_at"])
+        rows = []
+
+        for dep in sorted_departures:
+            key = (
+                dep["transport_mode"],
+                dep["line"],
+                dep["destination"]
+            )
+
+            row = next((item for item in rows if item["key"] == key), None)
+            if row is None:
+                row = {"key": key, "group": []}
+                rows.append(row)
+
+            if len(row["group"]) < 3:
+                row["group"].append(dep)
+
+        return rows[:5]
+
     def draw(self, black, red, departures):
         draw = ImageDraw.Draw(black)
         draw_red = ImageDraw.Draw(red)
@@ -303,9 +343,10 @@ class DepartureArea:
             draw.text((30, y), "Inga avganger hittades", font=self.font, fill=0)
             return
 
-        for (mode, line, destination), group in list(
-            self.group_departures(departures).items()
-        )[:5]:
+        for row in self.build_rows(departures):
+            mode, line, destination = row["key"]
+            group = row["group"]
+
             draw.text((30, y), group[0]["time"], font=self.font, fill=0)
             draw_red.text((125, y), line, font=self.font, fill=0)
 
@@ -321,12 +362,12 @@ class DepartureArea:
 
     def refresh_countdowns(self, black, departures):
         draw = ImageDraw.Draw(black)
-        draw.rectangle((520, 168, 799, 435), fill=255)
+        left, top, right, bottom = self.region
+        draw.rectangle((left, top, right - 1, bottom - 1), fill=255)
 
         y = 175
-        for (mode, line, destination), group in list(
-            self.group_departures(departures).items()
-        )[:5]:
+        for row in self.build_rows(departures):
+            group = row["group"]
             countdowns = "  ".join(
                 str(dep["minutes"])+ " min" for dep in group
             )
@@ -347,8 +388,18 @@ class DepartureBoard:
         self.departures = DepartureArea(font)
         self.base_black = None
         self.base_red = None
+        self.dynamic_refresh_count = 0
+        self.partial_mode = False
+        self.displayed_row_signature = None
 
     def refresh_full(self, departures):
+        # return to normal full-refresh mode if necessary
+        if not PREVIEW_MODE and self.partial_mode:
+            self.display.init()
+            self.partial_mode = False
+
+        live_departures = self.get_live_departures(departures)
+
         # create a complete black and red frame
         black = Image.new('1', (self.width, self.height), 255)
         red = Image.new('1', (self.width, self.height), 255)
@@ -359,11 +410,12 @@ class DepartureBoard:
             red.paste(self.header.red, (0, 0))
 
         self.clock.draw(black)
-        self.departures.draw(black, red, departures)
+        self.departures.draw(black, red, live_departures)
 
         # keep a copy for minute refreshes
         self.base_black = black.copy()
         self.base_red = red.copy()
+        self.displayed_row_signature = self.get_row_signature(live_departures)
 
         logging.info("Updating e-Paper display...")
         self.display.display(
@@ -376,26 +428,28 @@ class DepartureBoard:
         if self.base_black is None:
             return
 
+        live_departures = self.get_live_departures(departures)
+        live_signature = self.get_row_signature(live_departures)
+
+        if live_signature != self.displayed_row_signature:
+            self.dynamic_refresh_count = 0
+            self.refresh_full(live_departures)
+            return
+
+        self.dynamic_refresh_count += 1
+
+        # full refresh every ten minutes to remove accumulated ghosting
+        if self.dynamic_refresh_count >= 10:
+            self.dynamic_refresh_count = 0
+            self.refresh_full(departures)
+            return
+
         black = self.base_black.copy()
         red = self.base_red.copy()
         draw = ImageDraw.Draw(black)
 
         # clear old dynamic values before drawing the new minute values
         self.clock.draw(black)
-        draw.rectangle((520, 168, 799, 435), fill=255)
-
-        now = datetime.now().astimezone()
-        live_departures = []
-        for dep in departures:
-            expected = dep.get("departure_at")
-            if expected is None:
-                continue
-
-            minutes = int((expected - now).total_seconds() / 60)
-            if minutes > 5:
-                live_dep = dep.copy()
-                live_dep["minutes"] = minutes
-                live_departures.append(live_dep)
 
         self.departures.refresh_countdowns(black, live_departures)
 
@@ -406,110 +460,79 @@ class DepartureBoard:
             )
         else:
             # partial refresh
-            self.display.init_part()
+            if not self.partial_mode:
+                self.display.init_part()
+                self.partial_mode = True
 
-            clock_region = black.crop((600, 1, 800, 150))
-            countdown_region = black.crop((520, 168, 800, 436))
+            clock_region = black.crop(self.clock.region)
+            countdown_region = black.crop(self.departures.region)
+
+            clock_left, clock_top, clock_right, clock_bottom = self.clock.region
+            departure_left, departure_top, departure_right, departure_bottom = self.departures.region
 
             self.display.display_Partial(
-                clock_region.tobytes(), 600, 1, 800, 150
+                clock_region.tobytes(),
+                clock_left,
+                clock_top,
+                clock_right,
+                clock_bottom
             )
             self.display.display_Partial(
-                countdown_region.tobytes(), 520, 168, 800, 436
+                countdown_region.tobytes(),
+                departure_left,
+                departure_top,
+                departure_right,
+                departure_bottom
             )
+
+    def get_live_departures(self, departures):
+        # recalculate countdowns and row order before drawing
+        now = datetime.now().astimezone()
+        live_departures = []
+
+        for dep in departures:
+            expected = dep.get("departure_at")
+            if expected is None:
+                continue
+
+            minutes = int((expected - now).total_seconds() / 60)
+            if minutes > 5:
+                live_dep = dep.copy()
+                live_dep["minutes"] = minutes
+                live_dep["time"] = expected.strftime("%H:%M")
+                live_departures.append(live_dep)
+
+        live_departures.sort(key=lambda dep: dep["departure_at"])
+        return live_departures
+
+    def get_row_signature(self, departures):
+        # include row order and first departure time, but not countdown-only changes
+        signature = []
+
+        for row in self.departures.build_rows(departures):
+            signature.append((
+                row["key"],
+                row["group"][0]["time"]
+            ))
+
+        return tuple(signature)
 
 
 # --------------------------------------------------
 # DYNAMIC MINUTE UPDATE
 # --------------------------------------------------
 
-base_black = None
-base_red = None
-header_black = None
-header_red = None
-
 
 def seconds_until_next_minute():
+    # calculate remaining wall-clock seconds until the next minute
     now = datetime.now().astimezone()
     seconds_into_minute = now.second + (now.microsecond / 1_000_000)
     return DYNAMIC_UPDATE_INTERVAL - seconds_into_minute
 
 
 def schedule_next_dynamic_update():
+    # schedule from monotonic time but align to wall-clock minute boundaries
     return time.monotonic() + seconds_until_next_minute()
-
-
-def refresh_dynamic_fields(departures):
-    global base_black, base_red, font
-
-    if base_black is None:
-        return
-
-    black = base_black.copy()
-    red = base_red.copy()
-
-    draw = ImageDraw.Draw(black)
-
-    # Clear old dynamic values before drawing the new minute values
-    # time (this is not working properly for some reason)
-    draw.rectangle((520, 1, 799, 150), fill=255)
-    # departures (this is working properly, curious)
-    draw.rectangle((520, 168, 799, 435), fill=255)
-
-    now = datetime.now().astimezone()
-
-    live_departures = []
-    for dep in departures:
-        expected = dep.get("departure_at")
-        if expected is None:
-            continue
-
-        minutes = int((expected - now).total_seconds() / 60)
-        if minutes > 5:
-            live_dep = dep.copy()
-            live_dep["minutes"] = minutes
-            live_departures.append(live_dep)
-
-    groups = {}
-    for dep in live_departures:
-        key = (dep["transport_mode"], dep["line"], dep["destination"])
-        if key not in groups:
-            groups[key] = []
-        if len(groups[key]) < 3:
-            groups[key].append(dep)
-
-    y = 175
-    for (mode, line, destination), group in list(groups.items())[:5]:
-        countdowns = "  ".join(
-            str(dep["minutes"])+ " min" for dep in group
-        )
-        draw.text((520, y), countdowns, font=font, fill=0)
-        y += 52
-
-    # draw the current time
-    now = datetime.now().astimezone()
-    time_text = now.strftime("%H:%M")
-    time_box = draw.textbbox((0, 0), time_text, font=font)
-    draw.text((800 - (time_box[2] - time_box[0]) - 30, 35),
-              time_text, font=font, fill=0)
-
-    if PREVIEW_MODE:
-        epd.display(epd.getbuffer(black), epd.getbuffer(red))
-    else:
-        # partal refresh
-        epd.init_part()
-
-        # crop the regions for partial update
-        clock_region = black.crop((600, 1, 800, 150))
-        countdown_region = black.crop((520, 168, 800, 436))
-
-        # partial updates
-        epd.display_Partial(
-            clock_region.tobytes(), 600, 1, 800, 150
-        )
-        epd.display_Partial(
-            countdown_region.tobytes(), 520, 168, 800, 436
-        )
 
 
 # --------------------------------------------------
@@ -571,6 +594,7 @@ def load_departure_cache():
                 cached_dep = dep.copy()
                 cached_dep["departure_at"] = departure_at
                 cached_dep["minutes"] = minutes
+                cached_dep["time"] = departure_at.strftime("%H:%M")
                 departures.append(cached_dep)
 
         departures.sort(key=lambda x: x["departure_at"])
